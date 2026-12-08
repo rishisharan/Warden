@@ -50,20 +50,13 @@ Configure these values outside source control before starting the services.
 | WARDEN_REP_PASSWORD_HASH | Java | BCrypt hash for user-a |
 | WARDEN_MANAGER_PASSWORD_HASH | Java | BCrypt hash for user-b |
 | WARDEN_RETRIEVAL_SERVICE_TOKEN | Java and Flask | The same high-entropy service token |
+| OPENAI_API_KEY | Flask and bulk ingestion | OpenAI API key used for embeddings |
 | WARDEN_EVAL_REP_PASSWORD | Live evaluator only | Demo rep password |
 | WARDEN_EVAL_MANAGER_PASSWORD | Live evaluator only | Demo manager password |
 
-Use different passwords for the two accounts. An account without a configured
-hash cannot sign in. If your local Python environment already includes bcrypt,
-this PowerShell example prompts for each password without putting it in the
-command history. Launch Java and Flask from shells that inherit their required
-variables.
-
-~~~powershell
-$env:WARDEN_REP_PASSWORD_HASH = python -c "import bcrypt,getpass; print(bcrypt.hashpw(getpass.getpass('Rep password: ').encode(), bcrypt.gensalt()).decode())"
-$env:WARDEN_MANAGER_PASSWORD_HASH = python -c "import bcrypt,getpass; print(bcrypt.hashpw(getpass.getpass('Manager password: ').encode(), bcrypt.gensalt()).decode())"
-$env:WARDEN_RETRIEVAL_SERVICE_TOKEN = python -c "import secrets; print(secrets.token_urlsafe(32))"
-~~~
+Use different passwords for the two accounts. Java creates each account at
+startup when it has the corresponding hash. Follow the startup steps below
+to set the hashes and share the retrieval token before starting Java.
 
 Use localhost consistently for the browser and Java so the browser sends the
 session cookie. Use HTTPS for any environment outside the local demo.
@@ -78,48 +71,101 @@ rep and asserts 502, a recorded retrieval violation, and no Ollama request.
 
 ## Run it
 
-Run each command block from the repository root. Set OPENAI_API_KEY in `warden-search/.env` or in your shell. Both Python entry points support `WARDEN_ENV_FILE` to select a different dotenv file and `WARDEN_DATA_DIR` to select a different data directory.
+The commands below use PowerShell. Run steps 1 through 5 in the same window
+from the repository root. Keep that window open while the Flask job is running.
 
-1. Run ingestion (only needed once, or again after adding/changing the
-   seed docs on disk - uploads through the UI don't need this):
-   ```
-   python -m pip install -r warden-search/requirements.txt
-   python warden-search/ingestion.py
+1. Prepare the Python environment. If the virtual environment already exists,
+   skip its creation.
+
+   ```powershell
+   python -m venv .\warden-search\.venv
+   $python = (Resolve-Path '.\warden-search\.venv\Scripts\python.exe').Path
+   & $python -m pip install -r .\warden-search\requirements.txt bcrypt
    ```
 
-2. Start the retrieval service:
-   ```
-   python warden-search/retrieval_service.py
-   ```
-   Runs on port 8011.
+2. Set `OPENAI_API_KEY` in the local `warden-search/.env` file. Keep that file
+   out of source control. If you use `WARDEN_ENV_FILE`, set it to an absolute
+   path and edit that file instead. Values in the dotenv file take precedence
+   over shell variables for Flask. Run bulk ingestion when setting up an empty
+   store or rebuilding from the seed files. UI uploads go directly into Chroma.
 
-3. Make sure Ollama is running locally with the chat model pulled:
+   ```powershell
+   & $python .\warden-search\ingestion.py
    ```
+
+3. Choose the two sign-in passwords and set the shared service token. The
+   prompts hide the passwords. The token command reuses the token from the
+   selected dotenv file when present and generates one for this PowerShell
+   session otherwise.
+
+   ```powershell
+   $env:WARDEN_REP_PASSWORD_HASH = & $python -c "import bcrypt,getpass; print(bcrypt.hashpw(getpass.getpass('Password for user-a: ').encode(), bcrypt.gensalt()).decode())"
+   $env:WARDEN_MANAGER_PASSWORD_HASH = & $python -c "import bcrypt,getpass; print(bcrypt.hashpw(getpass.getpass('Password for user-b: ').encode(), bcrypt.gensalt()).decode())"
+   $env:WARDEN_RETRIEVAL_SERVICE_TOKEN = & $python -c "import os; from dotenv import dotenv_values; from secrets import token_urlsafe; value = dotenv_values(os.getenv('WARDEN_ENV_FILE', 'warden-search/.env')).get('WARDEN_RETRIEVAL_SERVICE_TOKEN'); print(value if value is not None else token_urlsafe(32))"
+   if ([string]::IsNullOrWhiteSpace($env:WARDEN_REP_PASSWORD_HASH) -or
+       [string]::IsNullOrWhiteSpace($env:WARDEN_MANAGER_PASSWORD_HASH) -or
+       [string]::IsNullOrWhiteSpace($env:WARDEN_RETRIEVAL_SERVICE_TOKEN)) {
+       throw 'Check the password prompts and remove or fill any blank token entry in the dotenv file.'
+   }
+   ```
+
+4. Start Flask on port 8011 and check its startup output.
+
+   ```powershell
+   $retrievalJob = Start-Job -Name WardenRetrieval -WorkingDirectory (Get-Location).Path -ArgumentList $python -ScriptBlock {
+       param($retrievalPython)
+       & $retrievalPython .\warden-search\retrieval_service.py
+   }
+   Receive-Job -Job $retrievalJob -Keep
+   ```
+
+   Once Flask reports that it is listening, verify that it accepts the same
+   token Java will use. Expect HTTP 200 with an empty results list. This
+   request checks the bearer token without contacting OpenAI.
+
+   ```powershell
+   $headers = @{ Authorization = "Bearer $env:WARDEN_RETRIEVAL_SERVICE_TOKEN" }
+   Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8011/search' -Headers $headers `
+       -ContentType 'application/json' -Body '{"question":"Health check","allowedAccessLevels":[]}'
+   ```
+
+5. Make sure Ollama is running locally, pull the model, and start Java on
+   port 8082 from the same PowerShell window.
+
+   ```powershell
    ollama pull llama3.2
+   mvn -f .\warden-api\pom.xml spring-boot:run
    ```
 
-4. Start the Java app:
-   ```
-   mvn -f warden-api/pom.xml spring-boot:run
-   ```
-   Runs on port 8082.
+6. Start the UI in a second PowerShell window, from the repository root.
 
-5. Start the UI:
-   ```
-   cd warden-ui
+   ```powershell
+   Set-Location .\warden-ui
    npm install
    npm run dev
    ```
-   Runs on port 5173 (`http://localhost:5173`) and talks to warden-api on
-   port 8082 - CORS for that origin is already open in `CorsConfig.java`.
 
-6. Sign in at http://localhost:5173 as user-a (support rep) or user-b (manager).
+7. Open `http://localhost:5173`. Sign in as `user-a` (support rep) or
+   `user-b` (manager) with the password you chose in step 3. Ask a test
+   question to check retrieval and answer generation.
    Managers can publish documents. For Postman, import the collection from
    warden-api. In a local Postman environment, set warden_username and
    warden_password. Run Get CSRF token, then Sign in, then Get CSRF token again.
    Keep Postman's cookie jar enabled. To switch roles,
    sign out and repeat the sign-in sequence.
 
+### Troubleshooting authentication
+
+| Symptom | Check and recovery |
+|---|---|
+| The UI opens but sign-in fails for one or both accounts | Set both password hashes in the PowerShell window that starts Maven. Restart Java and sign in with the passwords entered at the prompts. |
+| Java logs `401 Unauthorized` with `{"error":"Unauthorized"}` from Flask | Run the token check in step 4. If it returns 401, check the dotenv token and restart Flask if you changed it. If the check succeeds but Java still gets 401, restart Java from the PowerShell window that passed the check. |
+| Java logs a retrieval `500` and Flask logs `401 Incorrect API key provided` | Update `OPENAI_API_KEY` in the dotenv file Flask uses and restart Flask to reload it. If the shared token stays the same, Java can keep running. |
+
+To read Flask's traceback or restart the retrieval job, first stop Maven
+with Ctrl+C in the startup window so you can enter PowerShell commands.
+Read the logs with `Receive-Job -Job $retrievalJob -Keep`. To restart Flask,
+run `Stop-Job -Job $retrievalJob` and repeat step 4, then start Maven again.
 
 ## Known gap (fixed 2026-09-25)
 
